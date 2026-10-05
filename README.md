@@ -1,5 +1,4 @@
-# FALL2026-P2-INTERNAL
-FALL 2026 - P2 **INTERNAL** DEVELOPMENT REPOSITORY
+# FALL2026-P2
 # RAFT
 
 This repository contains the starter code for project 2 (15-440/15-640, Fall 2026). It also contains
