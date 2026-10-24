@@ -40,7 +40,7 @@ Andrew ID: einj
 ### 5. General Notes
 
 > Any additional notes on AI usage.
-AI helped me write function and field comments for the code I wrote. I gave it a comment style I would like to work with, and also had  it remove all TODO comments. For brainstorming, Claude helped me choose timing parameters within the handout’s constraints (110 ms heartbeats so under 10/sec, randomized 400–700 ms election timeouts so re-election finishes well under 5 seconds).
+AI helped me write function and field comments for the code I wrote. I gave it a comment style I would like to work with, and also had  it remove all TODO comments. For brainstorming, Claude helped me choose timing parameters within the handout’s constraints (110 ms heartbeats so under 10/sec, randomized 800–1200 ms election timeouts so re-election finishes well under 5 seconds).
 
 ### 6. Certification
 

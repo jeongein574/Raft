@@ -55,8 +55,8 @@ const kLogOutputDir = "./raftlogs/"
 // Timing settings, at most 10 heartbeats per second and re-election within 5s.
 const (
 	heartbeatInterval  = 110 * time.Millisecond
-	minElectionTimeout = 400 * time.Millisecond
-	maxElectionTimeout = 700 * time.Millisecond
+	minElectionTimeout = 800 * time.Millisecond
+	maxElectionTimeout = 1200 * time.Millisecond
 	timerCheckInterval = 10 * time.Millisecond
 )
 
@@ -514,10 +514,13 @@ func (rf *Raft) sendAppendEntries(server int, args *AppendEntriesArgs, reply *Ap
 	return rf.peers[server].Call("Raft.AppendEntries", args, reply)
 }
 
-
 // Steps down to follower, adopting term if it is newer.
 // Caller must hold rf.mux.
 func (rf *Raft) becomeFollower(term int) {
+	// A leader's old deadline is stale, so give it a fresh one.
+	if rf.role == Leader {
+		rf.resetElectionTimer()
+	}
 	if term > rf.currentTerm {
 		rf.currentTerm = term
 		rf.votedFor = -1
