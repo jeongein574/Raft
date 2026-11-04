@@ -111,6 +111,7 @@ type Raft struct {
 	votesReceived    int               // votes collected in the current election
 	electionDeadline time.Time         // start an election if no leader is heard from by then
 	applyCh          chan ApplyCommand // where committed entries are delivered
+	applyCond        *sync.Cond        // wakes the applier when commitIndex moves forward
 	stopped          bool              // set when the tester stops this peer
 }
 
@@ -256,8 +257,22 @@ func (rf *Raft) PutCommand(command interface{}) (int, int, bool) {
 	term := -1
 	isLeader := true
 
-	// TODO - Your code here (2B)
+	rf.mux.Lock()
+	defer rf.mux.Unlock()
 
+	term = rf.currentTerm
+	if rf.role != Leader {
+		isLeader = false
+		return index, term, isLeader
+	}
+
+	rf.log = append(rf.log, LogEntry{Term: term, Command: command})
+	index = rf.lastLogIndex()
+	rf.matchIndex[rf.me] = index
+	rf.logger.Printf("term %d: put command at index %d", term, index)
+
+	// Replicate right away instead of waiting for the next heartbeat.
+	rf.sendEntriesToAll()
 	return index, term, isLeader
 }
 
@@ -274,6 +289,7 @@ func (rf *Raft) Stop() {
 	rf.mux.Lock()
 	defer rf.mux.Unlock()
 	rf.stopped = true
+	rf.applyCond.Broadcast()
 }
 
 // NewPeer
@@ -329,9 +345,11 @@ func NewPeer(peers []*rpc.ClientEnd, me int, applyCh chan ApplyCommand) *Raft {
 	rf.commitIndex = 0
 	rf.lastApplied = 0
 	rf.applyCh = applyCh
+	rf.applyCond = sync.NewCond(&rf.mux)
 	rf.resetElectionTimer()
 
 	go rf.runElectionTimer()
+	go rf.runApplier()
 
 	return rf
 }
@@ -427,7 +445,8 @@ func (rf *Raft) becomeLeader() {
 	go rf.runHeartbeats(rf.currentTerm)
 }
 
-// Sends heartbeats regularly while we are still leader of term.
+// Sends AppendEntries to every peer regularly while we are still leader of
+// term. These double as heartbeats when there is nothing new to send.
 func (rf *Raft) runHeartbeats(term int) {
 	for {
 		rf.mux.Lock()
@@ -436,32 +455,42 @@ func (rf *Raft) runHeartbeats(term int) {
 			rf.mux.Unlock()
 			return
 		}
-		for server := range rf.peers {
-			if server != rf.me {
-				go rf.sendHeartbeat(server, rf.makeAppendEntriesArgs(server))
-			}
-		}
+		rf.sendEntriesToAll()
 		rf.mux.Unlock()
 
 		time.Sleep(heartbeatInterval)
 	}
 }
 
-// Builds the AppendEntries arguments for one peer.
-// Caller must hold rf.mux.
+// Sends one round of AppendEntries to every other peer, carrying any log
+// entries each one is missing. Caller must hold rf.mux.
+func (rf *Raft) sendEntriesToAll() {
+	for server := range rf.peers {
+		if server != rf.me {
+			go rf.sendEntriesTo(server, rf.makeAppendEntriesArgs(server))
+		}
+	}
+}
+
+// Builds the AppendEntries arguments for one peer, including a copy of every
+// entry from its nextIndex onward. Caller must hold rf.mux.
 func (rf *Raft) makeAppendEntriesArgs(server int) AppendEntriesArgs {
 	prevIndex := rf.nextIndex[server] - 1
+	entries := make([]LogEntry, len(rf.log)-prevIndex-1)
+	copy(entries, rf.log[prevIndex+1:])
 	return AppendEntriesArgs{
 		Term:         rf.currentTerm,
 		LeaderId:     rf.me,
 		PrevLogIndex: prevIndex,
 		PrevLogTerm:  rf.log[prevIndex].Term,
+		Entries:      entries,
 		LeaderCommit: rf.commitIndex,
 	}
 }
 
-// Sends one AppendEntries RPC and steps down if the reply shows a newer term.
-func (rf *Raft) sendHeartbeat(server int, args AppendEntriesArgs) {
+// Sends one AppendEntries RPC and updates nextIndex and matchIndex for that
+// peer based on the reply.
+func (rf *Raft) sendEntriesTo(server int, args AppendEntriesArgs) {
 	reply := AppendEntriesReply{}
 	if !rf.sendAppendEntries(server, &args, &reply) {
 		return
@@ -469,8 +498,67 @@ func (rf *Raft) sendHeartbeat(server int, args AppendEntriesArgs) {
 
 	rf.mux.Lock()
 	defer rf.mux.Unlock()
+
 	if reply.Term > rf.currentTerm {
 		rf.becomeFollower(reply.Term)
+		return
+	}
+	// Ignore the reply if we are no longer leader of the term it belongs to.
+	if rf.role != Leader || rf.currentTerm != args.Term {
+		return
+	}
+
+	if reply.Success {
+		newMatch := args.PrevLogIndex + len(args.Entries)
+		if newMatch > rf.matchIndex[server] {
+			rf.matchIndex[server] = newMatch
+			rf.nextIndex[server] = newMatch + 1
+			rf.advanceCommitIndex()
+		}
+		return
+	}
+
+	// The follower's log did not match. Skip back past the conflict and
+	// retry, unless a newer reply has already moved nextIndex.
+	if rf.nextIndex[server] != args.PrevLogIndex+1 {
+		return
+	}
+	rf.nextIndex[server] = rf.findNextIndex(reply)
+	go rf.sendEntriesTo(server, rf.makeAppendEntriesArgs(server))
+}
+
+// Picks where to resume sending to a follower whose log did not match, using
+// the conflict hint in its reply. Caller must hold rf.mux.
+func (rf *Raft) findNextIndex(reply AppendEntriesReply) int {
+	if reply.ConflictTerm != -1 {
+		for index := rf.lastLogIndex(); index > 0; index-- {
+			if rf.log[index].Term == reply.ConflictTerm {
+				return index + 1
+			}
+		}
+	}
+	return max(reply.ConflictIndex, 1)
+}
+
+// Moves commitIndex forward to the highest index stored on a majority of
+// peers. Only entries from the current term are counted, as section 5.4.2 of
+// the Raft paper requires. Caller must hold rf.mux.
+func (rf *Raft) advanceCommitIndex() {
+	for index := rf.lastLogIndex(); index > rf.commitIndex; index-- {
+		if rf.log[index].Term != rf.currentTerm {
+			return
+		}
+		copies := 0
+		for server := range rf.peers {
+			if rf.matchIndex[server] >= index {
+				copies++
+			}
+		}
+		if copies > len(rf.peers)/2 {
+			rf.commitIndex = index
+			rf.applyCond.Broadcast()
+			return
+		}
 	}
 }
 
@@ -484,10 +572,13 @@ type AppendEntriesArgs struct {
 	LeaderCommit int
 }
 
-// Holds AppendEntries RPC results.
+// Holds AppendEntries RPC results. On a mismatch, ConflictTerm and
+// ConflictIndex tell the leader how far back to skip.
 type AppendEntriesReply struct {
-	Term    int
-	Success bool
+	Term          int
+	Success       bool
+	ConflictTerm  int // term of our mismatched entry, or -1 if our log is too short
+	ConflictIndex int // first index we have for ConflictTerm, or our log length
 }
 
 // Handles an AppendEntries RPC from the leader.
@@ -495,18 +586,68 @@ func (rf *Raft) AppendEntries(args *AppendEntriesArgs, reply *AppendEntriesReply
 	rf.mux.Lock()
 	defer rf.mux.Unlock()
 
+	reply.Success = false
+	reply.ConflictTerm = -1
+	reply.ConflictIndex = 0
 	if args.Term < rf.currentTerm {
 		reply.Term = rf.currentTerm
-		reply.Success = false
 		return
 	}
 
 	// The sender is a real leader, so follow it and reset our timer.
 	rf.becomeFollower(args.Term)
 	rf.resetElectionTimer()
-
 	reply.Term = rf.currentTerm
+
+	// Our log is too short to contain the entry before the new ones.
+	if args.PrevLogIndex > rf.lastLogIndex() {
+		reply.ConflictIndex = len(rf.log)
+		return
+	}
+	// The entry before the new ones has the wrong term, so report where that
+	// term starts in our log.
+	if rf.log[args.PrevLogIndex].Term != args.PrevLogTerm {
+		reply.ConflictTerm = rf.log[args.PrevLogIndex].Term
+		reply.ConflictIndex = rf.firstIndexOfTerm(reply.ConflictTerm, args.PrevLogIndex)
+		return
+	}
+
+	rf.appendNewEntries(args.PrevLogIndex, args.Entries)
+
+	lastNewIndex := args.PrevLogIndex + len(args.Entries)
+	newCommit := min(args.LeaderCommit, lastNewIndex)
+	if newCommit > rf.commitIndex {
+		rf.commitIndex = newCommit
+		rf.applyCond.Broadcast()
+	}
 	reply.Success = true
+}
+
+// Adds the leader's entries after prevIndex. An existing entry is only
+// removed, along with everything after it, when it conflicts with a new one,
+// so a delayed older RPC can never shorten the log. Caller must hold rf.mux.
+func (rf *Raft) appendNewEntries(prevIndex int, entries []LogEntry) {
+	for i, entry := range entries {
+		index := prevIndex + 1 + i
+		if index > rf.lastLogIndex() {
+			rf.log = append(rf.log, entries[i:]...)
+			return
+		}
+		if rf.log[index].Term != entry.Term {
+			rf.log = append(rf.log[:index], entries[i:]...)
+			return
+		}
+	}
+}
+
+// Returns the first index at or before limit whose entry has the given term.
+// Caller must hold rf.mux.
+func (rf *Raft) firstIndexOfTerm(term int, limit int) int {
+	index := limit
+	for index > 1 && rf.log[index-1].Term == term {
+		index--
+	}
+	return index
 }
 
 // Sends an AppendEntries RPC and reports whether a reply arrived.
@@ -544,4 +685,32 @@ func (rf *Raft) lastLogIndex() int {
 // Returns the term of the last log entry. Caller must hold rf.mux.
 func (rf *Raft) lastLogTerm() int {
 	return rf.log[rf.lastLogIndex()].Term
+}
+
+// Delivers newly committed entries on applyCh in log order. It runs in its
+// own goroutine so a slow reader of applyCh never blocks the rest of Raft.
+func (rf *Raft) runApplier() {
+	for {
+		rf.mux.Lock()
+		for !rf.stopped && rf.lastApplied >= rf.commitIndex {
+			rf.applyCond.Wait()
+		}
+		if rf.stopped {
+			rf.mux.Unlock()
+			return
+		}
+		var toApply []ApplyCommand
+		for rf.lastApplied < rf.commitIndex {
+			rf.lastApplied++
+			toApply = append(toApply, ApplyCommand{
+				Index:   rf.lastApplied,
+				Command: rf.log[rf.lastApplied].Command,
+			})
+		}
+		rf.mux.Unlock()
+
+		for _, msg := range toApply {
+			rf.applyCh <- msg
+		}
+	}
 }
